@@ -1,6 +1,6 @@
 # dsh-basic-auth
 
-DSH（DeepSeek Harness）のWeb GUIにHTTP Basic認証を追加するDSH bundleです。DSH 0.2.2-rc.3以降で動きます。
+DSH（DeepSeek Harness）のWeb GUIにHTTP Basic認証を追加するDSH bundleです。DSH 0.2.3-alpha.2以降で動きます。
 
 起動時に表示される`?token=...`付きURLの代わりに、ブラウザ標準のパスワードダイアログでログインできます。認証に成功するとDSH本来の署名Cookieが発行されるので、`/api`やWebSocketは既存のCookie認証のまま動きます。
 

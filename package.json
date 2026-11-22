@@ -1,6 +1,6 @@
 {
   "name": "dsh-basic-auth",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "HTTP Basic authentication gate for the DeepSeek Harness Web GUI",
   "type": "module",
   "main": "./src/index.mjs",
@@ -22,7 +22,7 @@
   },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.2-rc.3"
+    "dsh": ">=0.2.3-alpha.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
