@@ -6,27 +6,27 @@ DSH（DeepSeek Harness）のWeb GUIにHTTP Basic認証を追加するDSH bundle�
 
 ## 仕組み
 
-DSHは起動ごとにランダムなトークンをURLで渡し、それを署名Cookieに交換してブラウザを認証します。このbundleは`/`のルートを横取りし、Cookieがない場合にBasic認証を要求します。
+DSHは起動ごとにランダムなトークンをURLで渡し、それを署名Cookieに交換してブラウザを認証します。DSH 0.2.3-alpha.2以降は`/`のルートを`remote-connection`が所有するため、このbundleはルートを登録せず、`webserver/request`の前処理でBasic認証を行います。
 
 ```
 ブラウザ
   │  GET /
   ▼
-dsh-basic-auth（exact route "/"）
+dsh-basic-auth（webserver/requestの前処理）
   │
-  ├─ 署名 Cookie あり ─────────────► index を返す
+  ├─ 署名 Cookie あり ─────────────► next()でremote-connectionへ。indexを返す
   │
   ├─ Authorization: Basic ────────► 資格情報を検証
   │                                   │
-  │                                   ├─ OK ──► authorizeIndex() を合成リクエストで呼ぶ
-  │                                   │          └─ 200 + Set-Cookie（index をそのまま返す）
+  │                                   ├─ OK ──► Cookieを設定してnext()
+  │                                   │          └─ remote-connectionがindexを返す
   │                                   │
   │                                   └─ NG ──► 401 + WWW-Authenticate
   │
-  └─ ?token=... ──────────────────► 既存のトークン交換（303 + Set-Cookie）
+  └─ ?token=... ──────────────────► Token Providerのトークン交換。303 + Set-Cookie
 ```
 
-- Cookieがない状態でBasic認証に成功すると、DSHの署名Cookieを発行し、同じレスポンスでindexを返します。303リダイレクトを挟まないため、Cookieの保存が遅い環境でもリダイレクトループになりません。
+- Cookieがない状態でBasic認証に成功すると、DSHの署名Cookieを設定して後続のハンドラに渡します。`/`の処理は`remote-connection`が行い、indexを返します。303リダイレクトを挟まないため、Cookieの保存が遅い環境でもリダイレクトループになりません。
 - 以後の`/api`とWebSocketは、これまでどおりConnectionのCookie認証で保護されます。
 - ブックマークや起動スクリプトの互換性のため、既存の`?token=...` URLも引き続き使えます。
 - パスワードが未設定または空の場合はBasic認証を有効にせず、DSH本来のトークン方式のまま動きます。
@@ -102,6 +102,7 @@ bundleのpatchはパッケージ内にあるので、プロファイル側の`co
 
 ## 既知の制約
 
+- DSH 0.2.3-alpha.2で`remote-connection`が`/`のexactルートを所有するようになりました。このプラグインはルートを登録せず、`webserver/request`の前処理でBasic認証を行い、Cookieを設定して`next()`を呼びます。`remote-connection`のログインページはBasic認証の後ろに残ります。
 - DSH 0.2.2-rc.3で`ctx.connection.authorizeIndex()`と`authenticatedUrl()`がToken Providerへ移りました。このプラグインは`@deepseek-ai/dsh-host-authentication-token`の`src/browser-auth.ts`を直接インポートして、Token Providerと同じ署名鍵とCookie形式を共有しています。このモジュールはパッケージの公開APIではないため、DSHの更新で動かなくなる可能性があります。
 - Cookieが保存されない環境では、indexは表示されても`/api`が401になります。DSHをTLSで動かしているのにHTTPでアクセスしている場合、`Secure` Cookieが保存されないためHTTPSでアクセスしてください。リバースプロキシ配下で`Host`が書き換わる環境では、Cookieのaudienceが一致せず再ログインが必要になることがあります。
 - `/index.html`を直接開いた場合、Basicチャレンジは出ません。Cookieがあればそのまま通ります。通常は`/`から入るため実用上は問題ありません。

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   constantTimeMatches,
-  createIndexHandler,
+  createRequestHandler,
   matchesBasicCredential,
   parseBasicCredential,
   resolveSettings,
@@ -26,32 +26,37 @@ function fixture(overrides = {}) {
     authenticatedUrl(base) { return `${base}?token=test-token` },
   }
   const ctx = {
-    root: {},
-    get: () => undefined,
-    effect(fn) { return fn() },
-    webServer: {
-      protocol: 'http:',
-      register(route) {
-        state.registered = route
-        return () => {}
-      },
-      readResource(request, peer) {
-        state.read = { request, peer }
-        return Promise.resolve(new Response('<html>index</html>', {
-          status: 200,
-          headers: { 'content-type': 'text/html; charset=utf-8' },
-        }))
-      },
-    },
+    webServer: { protocol: 'http:' },
     connection: {
       admit(request) {
         return state.admit === undefined ? { rejection: 401 } : state.admit(request)
       },
-      browserPeer: { id: 'browser' },
     },
-    webApp: { getAdvertisedUrl: () => 'http://localhost:3080/' },
   }
   return { ctx, state, auth }
+}
+
+function request(url = '/', headers = {}) {
+  return { method: 'GET', url, headers, socket: { destroyed: false } }
+}
+
+function response() {
+  return {
+    destroyed: false,
+    status: undefined,
+    headers: {},
+    body: undefined,
+    writeHead(status, nextHeaders) {
+      this.status = status
+      Object.assign(this.headers, nextHeaders)
+    },
+    setHeader(name, value) {
+      this.headers[name] = value
+    },
+    end(body) {
+      this.body = body
+    },
+  }
 }
 
 test('resolveSettings defaults to the token-only flow', () => {
@@ -110,18 +115,18 @@ test('constantTimeMatches compares two secrets', () => {
   assert.equal(constantTimeMatches('a', 'a'.repeat(1000)), false)
 })
 
-test('an admitted cookie reads the index', async () => {
-  const { ctx, state, auth } = fixture({ admit: () => ({ peer: { id: 'browser' } }) })
-  const handle = createIndexHandler(ctx, SETTINGS, auth)
-  const response = await handle(new Request('http://x/'))
-  assert.equal(response.status, 200)
-  assert.equal(await response.text(), '<html>index</html>')
-  assert.equal(state.read.peer.id, 'browser')
-  assert.equal(state.read.request.url, 'http://dsh.invalid/index.html')
+test('an admitted cookie passes to the next handler', async () => {
+  const { ctx, auth } = fixture({ admit: () => ({ peer: { id: 'browser' } }) })
+  const handle = createRequestHandler(ctx, SETTINGS, auth)
+  const res = response()
+  let next = false
+  await handle(request('/', { host: 'localhost:3080' }), res, async () => { next = true })
+  assert.equal(next, true)
+  assert.equal(res.status, undefined)
 })
 
-test('a valid Basic credential mints the signed cookie and serves the index', async () => {
-  const { ctx, state, auth } = fixture({
+test('a valid Basic credential sets the cookie and passes through', async () => {
+  const { ctx, auth } = fixture({
     authorizeIndex(request, response, secure) {
       assert.match(request.url, /^\/\?token=test-token$/u)
       assert.equal(secure, false)
@@ -133,79 +138,89 @@ test('a valid Basic credential mints the signed cookie and serves the index', as
       return false
     },
   })
-  const handle = createIndexHandler(ctx, SETTINGS, auth)
-  const response = await handle(new Request('http://x/', {
-    headers: { authorization: basic('dsh', 's3cret') },
-  }))
-  assert.equal(response.status, 200)
-  assert.equal(response.headers.get('set-cookie'), 'dsh-auth-test=session')
-  assert.equal(response.headers.get('cache-control'), 'no-store')
-  assert.equal(await response.text(), '<html>index</html>')
-  assert.equal(state.read.peer.id, 'browser')
+  const handle = createRequestHandler(ctx, SETTINGS, auth)
+  const res = response()
+  let next = false
+  await handle(request('/', {
+    host: 'localhost:3080',
+    authorization: basic('dsh', 's3cret'),
+  }), res, async () => { next = true })
+  assert.equal(next, true)
+  assert.equal(res.headers['set-cookie'], 'dsh-auth-test=session')
 })
 
-test('a failed token exchange answers 401 instead of serving the index', async () => {
-  const { ctx, state, auth } = fixture({
+test('a failed token exchange answers 401 without passing through', async () => {
+  const { ctx, auth } = fixture({
     authorizeIndex(request, response) {
       response.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
       response.end('unauthorized\n')
       return false
     },
   })
-  const handle = createIndexHandler(ctx, SETTINGS, auth)
-  const response = await handle(new Request('http://x/', {
-    headers: { authorization: basic('dsh', 's3cret') },
-  }))
-  assert.equal(response.status, 401)
-  assert.equal(state.read, undefined)
+  const handle = createRequestHandler(ctx, SETTINGS, auth)
+  const res = response()
+  let next = false
+  await handle(request('/', {
+    host: 'localhost:3080',
+    authorization: basic('dsh', 's3cret'),
+  }), res, async () => { next = true })
+  assert.equal(next, false)
+  assert.equal(res.status, 401)
 })
 
 test('a wrong Basic credential answers 401 with a challenge', async () => {
   const { ctx, auth } = fixture()
-  const handle = createIndexHandler(ctx, SETTINGS, auth)
-  const response = await handle(new Request('http://x/', {
-    headers: { authorization: basic('dsh', 'wrong') },
-  }))
-  assert.equal(response.status, 401)
-  assert.match(response.headers.get('www-authenticate'), /^Basic realm="DSH", charset="UTF-8"$/u)
-  assert.match(await response.text(), /authentication required/u)
+  const handle = createRequestHandler(ctx, SETTINGS, auth)
+  const res = response()
+  let next = false
+  await handle(request('/', {
+    host: 'localhost:3080',
+    authorization: basic('dsh', 'wrong'),
+  }), res, async () => { next = true })
+  assert.equal(next, false)
+  assert.equal(res.status, 401)
+  assert.match(res.headers['www-authenticate'], /^Basic realm="DSH", charset="UTF-8"$/u)
+  assert.match(res.body, /authentication required/u)
 })
 
-test('a launch-token URL keeps its 303 flow', async () => {
-  const { ctx, auth } = fixture({
-    authorizeIndex(request, response) {
-      assert.equal(request.url, 'http://x/?token=legacy')
-      response.writeHead(303, { location: './', 'set-cookie': 'dsh-auth-test=session' })
-      response.end()
-      return false
-    },
-  })
-  const handle = createIndexHandler(ctx, SETTINGS, auth)
-  const response = await handle(new Request('http://x/?token=legacy'))
-  assert.equal(response.status, 303)
-})
-
-test('without a password the handler delegates to the token flow', async () => {
-  const { ctx, state, auth } = fixture()
-  const handle = createIndexHandler(ctx, { ...SETTINGS, password: '', enabled: false }, auth)
-  const response = await handle(new Request('http://x/'))
-  assert.equal(response.status, 401)
-  assert.equal(response.headers.get('www-authenticate'), null)
-  assert.equal(state.read, undefined)
-})
-
-test('the Host/Origin fence stays a 403', async () => {
-  const { ctx, auth } = fixture({ admit: () => ({ rejection: 403 }) })
-  const handle = createIndexHandler(ctx, SETTINGS, auth)
-  const response = await handle(new Request('http://x/'))
-  assert.equal(response.status, 403)
-  assert.equal(await response.text(), 'forbidden\n')
-})
-
-test('HEAD omits the challenge body', async () => {
+test('without a password the handler passes through', async () => {
   const { ctx, auth } = fixture()
-  const handle = createIndexHandler(ctx, SETTINGS, auth)
-  const response = await handle(new Request('http://x/', { method: 'HEAD' }))
-  assert.equal(response.status, 401)
-  assert.equal(await response.text(), '')
+  const handle = createRequestHandler(ctx, { ...SETTINGS, password: '', enabled: false }, auth)
+  const res = response()
+  let next = false
+  await handle(request('/'), res, async () => { next = true })
+  assert.equal(next, true)
+  assert.equal(res.status, undefined)
+})
+
+test('the Host/Origin fence answers 403', async () => {
+  const { ctx, auth } = fixture({ admit: () => ({ rejection: 403 }) })
+  const handle = createRequestHandler(ctx, SETTINGS, auth)
+  const res = response()
+  let next = false
+  await handle(request('/'), res, async () => { next = true })
+  assert.equal(next, false)
+  assert.equal(res.status, 403)
+  assert.equal(res.body, 'forbidden\n')
+})
+
+test('a non-root path passes through', async () => {
+  const { ctx, auth } = fixture()
+  const handle = createRequestHandler(ctx, SETTINGS, auth)
+  const res = response()
+  let next = false
+  await handle(request('/api'), res, async () => { next = true })
+  assert.equal(next, true)
+  assert.equal(res.status, undefined)
+})
+
+test('HEAD responses omit the challenge body', async () => {
+  const { ctx, auth } = fixture()
+  const handle = createRequestHandler(ctx, SETTINGS, auth)
+  const res = response()
+  const req = request('/', { host: 'localhost:3080' })
+  req.method = 'HEAD'
+  await handle(req, res, async () => {})
+  assert.equal(res.status, 401)
+  assert.equal(res.body, undefined)
 })

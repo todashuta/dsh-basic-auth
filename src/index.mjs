@@ -7,15 +7,16 @@
  * ある他の通信、つまり`/api`ブリッジとすべてのWebSocketは、既存のCookie認証の
  * ままで動き続ける。
  *
+ * DSH 0.2.3-alpha.2で`remote-connection`が`/`のexactルートを所有するように
+ * なった。そのため、このプラグインはルートを登録せず、`webserver/request`の
+ * 前処理でBasic認証を行う。認証に成功したらCookieを設定して`next()`を呼び、
+ * `/`の処理は`remote-connection`に任せる。
+ *
  * DSH 0.2.2-rc.3で`ctx.connection.authorizeIndex`と`authenticatedUrl`が
  * Token Providerへ移った。このプラグインは
  * `@deepseek-ai/dsh-host-authentication-token`の`src/browser-auth.ts`から
  * BrowserAuthを直接使い、Token Providerと同じ署名鍵とCookie形式を共有する。
  * このモジュールはパッケージの公開APIではないため、DSHの更新で壊れる可能性がある。
- *
- * DSH本体のclient-connectionを書き換えない理由：配布パッケージへのpatchは、
- * DSHの内部をアップグレードのたびに追いかけなければならず、そもそもチェックアウトが
- * 読み取り専用だと適用できない。
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto'
@@ -35,15 +36,14 @@ const COOKIE_MAX_AGE_DAYS = 30
 const DEFAULT_USERNAME = 'dsh'
 const DEFAULT_REALM = 'DeepSeek Harness'
 const BASIC_CREDENTIAL = /^Basic[ \t]+([A-Za-z0-9+/=]+)$/iu
-const INDEX_URL = 'http://dsh.invalid/index.html'
 const TOKEN_PROBE_URL = 'http://dsh.invalid/'
 const TEXT_HEADERS = { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' }
 
-/** URL表示済みのroot context。プラグインは同じroot contextでもう一度適用され得る。 */
+/** URL表示済みのroot context。プラグインは同じroot contextでもう一度実効され得る。 */
 const ANNOUNCED = new WeakSet()
 
 /**
- * `/`にBasic認証ゲートを組み込む。
+ * `/`の前処理を`webserver/request`に組み込む。
  * @param ctx - このゲートが必要とするWebサービスを載せたCordis context。
  * @param config - 生のプラグイン設定。{@link resolveSettings}を参照。
  */
@@ -53,13 +53,13 @@ export async function apply(ctx, config) {
   const { Context } = await import('@deepseek-ai/cordis')
   const rootContext = ctx[Context.root]
   const auth = await BrowserAuth.create(rootContext, ctx.credentials, COOKIE_MAX_AGE_DAYS)
-  const handle = createIndexHandler(ctx, settings, auth)
-  // WebServerの既定はrequiredなので、Basic認証を自前で処理する
-  // このルートはanonymousを明示する
-  ctx.effect(
-    () => ctx.webServer.register({ kind: 'exact', path: '/', resource: handle, auth: 'anonymous' }),
-    'dsh-basic-auth: index gate',
-  )
+  const handle = createRequestHandler(ctx, settings, auth)
+  ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(() => {
+      webCtx.on('webserver/request', handle)
+      return () => { webCtx.off('webserver/request', handle) }
+    }, 'dsh-basic-auth: index gate')
+  })
   announce(ctx, settings, auth, rootContext)
 }
 
@@ -89,69 +89,80 @@ export function resolveSettings(config) {
 }
 
 /**
- * `/`のresourceを作る。トークン交換、Cookieによる通過、その後にBasicの順に判定する。
- * @param ctx - Webサービスを載せたCordis context。
+ * `/`の前処理を作る。Cookieによる通過、Basic認証、認証後の通過の順に判定する。
+ * @param ctx - `connection`を載せたCordis context。
  * @param settings - {@link resolveSettings}が返した検証済み設定。
  * @param auth - Token Providerと同じCookieを発行するBrowserAuth。
- * @returns `/`のGETとHEADに応じるwebserver resource。
+ * @returns `/`の`webserver/request`リスナー。
  */
-export function createIndexHandler(ctx, settings, auth) {
-  const readIndex = (request) => {
-    // `/index.html`は静的fallbackルートの処理対象で、このexactルートには来ない。
-    // そのためindexの読み出しが自分自身に再帰しない
-    const method = request.method === 'HEAD' ? 'HEAD' : 'GET'
-    return ctx.webServer.readResource(
-      new Request(INDEX_URL, { method }),
-      ctx.connection.browserPeer,
-    )
-  }
+export function createRequestHandler(ctx, settings, auth) {
+  return async function handleRequest(request, response, next) {
+    if (request.socket?.destroyed || response.destroyed) return
+    const url = new URL(request.url ?? '/', 'http://dsh.invalid')
+    // `/`以外はこのゲートの対象外
+    if (url.pathname !== '/') { await next(); return }
 
-  const tokenExchange = (request) => captureAuthorizeIndex(
-    ctx,
-    auth,
-    { method: request.method, url: request.url, headers: request.headers },
-    () => readIndex(request),
-  )
+    // Token Providerが`?token=`を先に処理する。ここへ来るのはトークンなしのリクエスト
+    const headers = new Headers()
+    for (const [name, value] of Object.entries(request.headers)) {
+      for (const item of typeof value === 'string' ? [value] : value ?? []) headers.append(name, item)
+    }
 
-  const mintCookie = (headers) => {
-    const tokenUrl = new URL(auth.authenticatedUrl(TOKEN_PROBE_URL))
-    const token = tokenUrl.searchParams.get('token')
-    if (token === null) return undefined
-    const exchange = captureAuthorizeIndex(
-      ctx,
-      auth,
-      { method: 'GET', url: `/?${new URLSearchParams({ token }).toString()}`, headers },
-      () => undefined,
-    )
-    if (exchange === undefined || exchange.status !== 303) return undefined
-    const cookie = exchange.headers.get('set-cookie')
-    return cookie === null ? undefined : cookie
-  }
-
-  return async function handleIndex(request) {
-    // 印刷されたものやブックマークされた`?token=` URLは、従来どおりに通す
-    if (new URL(request.url).searchParams.has('token')) return tokenExchange(request)
-
-    const admission = ctx.connection.admit({ headers: request.headers })
-    if ('peer' in admission) return readIndex(request)
+    const admission = ctx.connection.admit({ headers })
+    if ('peer' in admission) { await next(); return }
     // 403はHost/Originのフェンス。Basic認証では直せない
-    if (admission.rejection === 403) return forbidden()
+    if (admission.rejection === 403) {
+      response.writeHead(403, TEXT_HEADERS)
+      response.end('forbidden\n')
+      return
+    }
 
     // パスワードが設定されていないとき、このプラグインは素通しにする。
     // indexの401をBasicで置き換えず、DSH本来のトークン方式のままで出す
-    if (!settings.enabled) return tokenExchange(request)
+    if (!settings.enabled) { await next(); return }
 
-    if (!matchesBasicCredential(request.headers.get('authorization'), settings)) {
-      return unauthorized(settings, request.method === 'HEAD')
+    if (!matchesBasicCredential(headers.get('authorization'), settings)) {
+      unauthorized(response, settings, request.method === 'HEAD')
+      return
     }
-    const cookie = mintCookie(request.headers)
-    if (cookie === undefined) return unauthorized(settings, request.method === 'HEAD')
-    // indexはCookieと同じレスポンスで返す。ここで303を返すと、ブラウザは
-    // Set-Cookieを保存した後にもう一度`/`へ取りに来る。Set-Cookieの保存が
-    // 遅い・拒否される環境では、Basicチャレンジとリダイレクトの間でループする
-    // （ERR_TOO_MANY_REDIRECTS）
-    return withCookie(await readIndex(request), cookie)
+    const cookie = mintCookie(ctx, auth, headers)
+    if (cookie === undefined) {
+      unauthorized(response, settings, request.method === 'HEAD')
+      return
+    }
+    // Cookieを設定して`/`の処理を次へ渡す。`remote-connection`がCookieを検証し、
+    // 有効ならindexを返す。303を挟まないので、Cookieの保存が遅い環境でも
+    // Basicチャレンジとリダイレクトの間でループしない
+    response.setHeader('set-cookie', cookie)
+    // 後続のハンドラはリクエストのCookieを見るので、同じリクエストにも組を載せる
+    const pair = cookie.split(';', 1)[0]
+    request.headers.cookie = request.headers.cookie === undefined
+      ? pair
+      : `${request.headers.cookie}; ${pair}`
+    await next()
   }
+}
+
+/**
+ * Basic認証の成功時に、Token Providerと同じ署名Cookieを発行する。
+ * @param ctx - `webServer`を載せたCordis context。
+ * @param auth - Token Providerと同じCookieを発行するBrowserAuth。
+ * @param headers - 実リクエストのヘッダ。
+ * @returns `Set-Cookie`の値。発行できなければundefined。
+ */
+function mintCookie(ctx, auth, headers) {
+  const tokenUrl = new URL(auth.authenticatedUrl(TOKEN_PROBE_URL))
+  const token = tokenUrl.searchParams.get('token')
+  if (token === null) return undefined
+  const exchange = captureAuthorizeIndex(
+    ctx,
+    auth,
+    { method: 'GET', url: `/?${new URLSearchParams({ token }).toString()}`, headers },
+    () => undefined,
+  )
+  if (exchange === undefined || exchange.status !== 303) return undefined
+  const cookie = exchange.headers.get('set-cookie')
+  return cookie === null ? undefined : cookie
 }
 
 /**
@@ -178,23 +189,6 @@ function captureAuthorizeIndex(ctx, auth, request, onAdmitted) {
   }, ctx.webServer.protocol === 'https:')
   if (admitted) return onAdmitted()
   return new Response(body, { status, headers })
-}
-
-/**
- * index応答に、発行したばかりのセッションCookieを付けて返し直す。
- * @param response - fallbackルートから届いたindex応答。
- * @param cookie - Token Providerが発行した`Set-Cookie`の値。
- * @returns 同じbodyに`set-cookie`と`cache-control: no-store`を載せた応答。
- */
-function withCookie(response, cookie) {
-  const headers = new Headers(response.headers)
-  headers.append('set-cookie', cookie)
-  headers.set('cache-control', 'no-store')
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  })
 }
 
 /**
@@ -242,23 +236,16 @@ export function constantTimeMatches(actual, expected) {
 
 /**
  * 認証がないリクエストにBasicチャレンジで応じる。
+ * @param response - node:httpの応答。
  * @param settings - realmを持つ検証済み設定。
  * @param head - HEADリクエストのときtrueで、応答からbodyを省く。
- * @returns 401応答。
  */
-function unauthorized(settings, head) {
-  return new Response(head ? null : 'dsh web authentication required\n', {
-    status: 401,
-    headers: {
-      ...TEXT_HEADERS,
-      'www-authenticate': `Basic realm="${settings.realm}", charset="UTF-8"`,
-    },
+function unauthorized(response, settings, head) {
+  response.writeHead(401, {
+    ...TEXT_HEADERS,
+    'www-authenticate': `Basic realm="${settings.realm}", charset="UTF-8"`,
   })
-}
-
-/** Host/Originのフェンスに拒否されたリクエストへの応答。 */
-function forbidden() {
-  return new Response('forbidden\n', { status: 403, headers: TEXT_HEADERS })
+  response.end(head ? undefined : 'dsh web authentication required\n')
 }
 
 /**
